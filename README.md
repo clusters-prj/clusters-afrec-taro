@@ -1,6 +1,13 @@
 # アフレコソフト
 
-## 準備（Ubuntu、初回だけ）
+## apt でインストール（clusters-prj のリポジトリを登録済みの場合）
+
+    sudo apt update && sudo apt install clusters-afrec-taro
+    clusters-afrec-taro            # アプリ一覧の「アフレコ太郎」からも起動できます
+
+公開するときは、GitHub の Actions で `publish-apt` を実行するか、`v1.0.0` のようなタグを push します。
+
+## ソースから動かす場合の準備（Ubuntu、初回だけ）
 
     sudo apt install ffmpeg libportaudio2 libxcb-cursor0 python3-venv
 

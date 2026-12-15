@@ -1,0 +1,31 @@
+name: publish-apt
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build .deb
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="0.1.$GITHUB_RUN_NUMBER"
+          fi
+          ./build-deb.sh "$ver"
+      - name: Upload to dockapt
+        env:
+          DOCKAPT_URL: ${{ secrets.DOCKAPT_URL }}
+          DOCKAPT_TOKEN: ${{ secrets.DOCKAPT_TOKEN }}
+        run: |
+          if [ -z "$DOCKAPT_URL" ] || [ -z "$DOCKAPT_TOKEN" ]; then
+            echo "::error::Secrets の DOCKAPT_URL と DOCKAPT_TOKEN を登録してください"
+            exit 1
+          fi
+          curl --fail-with-body -H "Authorization: Bearer $DOCKAPT_TOKEN" \
+            --data-binary "@$(echo dist/*.deb)" "$DOCKAPT_URL/api/upload"
