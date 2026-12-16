@@ -185,7 +185,7 @@ class Engine:
     def callback(self, indata, outdata, frames, time_info, status):
         mono = np.zeros(frames, dtype=np.float32)
         peak = float(np.abs(indata).max()) if len(indata) else 0.0
-        self.level = peak
+        self.level = max(self.level, peak)  # 画面が読み取るまでの最大値
         self.peak_hold = max(self.peak_hold, peak)
         with self.lock:
             if self.playing:
@@ -215,6 +215,11 @@ class Engine:
         buf = np.zeros_like(mono)
         self.project.mix(buf, p, segs, takes)
         mono += buf * self.take_gain
+
+    def take_level(self):
+        """前回読み取り以降のピークを返してリセットする。"""
+        v, self.level = self.level, 0.0
+        return v
 
     def play(self, pos=None, solo=None):
         with self.lock:

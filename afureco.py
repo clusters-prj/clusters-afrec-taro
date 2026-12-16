@@ -104,19 +104,36 @@ class VideoView(QWidget):
 
 
 class Meter(QWidget):
+    """アタックは即時、リリースはゆっくり。ピークは1秒保持してから落とす。"""
+    FALL_DB = 24.0   # 1秒あたりの下がり幅
+    HOLD = 1.0       # ピークマークの保持秒数
+
     def __init__(self):
         super().__init__()
-        self.level, self.clip = 0.0, False
+        self.db, self.peak_db, self.peak_at = -90.0, -90.0, 0.0
+        self.last = time.monotonic()
+        self.clip = False
         self.setFixedHeight(18)
 
-    def paintEvent(self, _):
+    def feed(self, level):
         import math
+        now = time.monotonic()
+        dt, self.last = now - self.last, now
+        db = 20 * math.log10(max(level, 1e-6))
+        self.db = db if db > self.db else max(db, self.db - self.FALL_DB * dt)
+        if db >= self.peak_db or now - self.peak_at > self.HOLD:
+            self.peak_db, self.peak_at = (db, now) if db >= self.peak_db else (self.db, now)
+
+    def paintEvent(self, _):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor("#222"))
-        db = 20 * math.log10(max(self.level, 1e-6))
-        frac = min(1.0, max(0.0, (db + 60) / 60))
-        color = "#e53935" if db > -3 else "#fdd835" if db > -12 else "#43a047"
-        p.fillRect(QRectF(0, 0, self.width() * frac, self.height()), QColor(color))
+
+        def pos(db):
+            return self.width() * min(1.0, max(0.0, (db + 60) / 60))
+
+        color = "#e53935" if self.db > -3 else "#fdd835" if self.db > -12 else "#43a047"
+        p.fillRect(QRectF(0, 0, pos(self.db), self.height()), QColor(color))
+        p.fillRect(QRectF(pos(self.peak_db) - 2, 0, 2, self.height()), QColor("white"))
         p.setPen(QColor("white"))
         p.drawText(self.rect(), Qt.AlignCenter, "CLIP!" if self.clip else "MIC")
 
@@ -132,7 +149,41 @@ class Timeline(QWidget):
         super().__init__()
         self.engine = engine
         self.drag = None  # (take_id or None, start, end)
+        self.zoom, self.area = 1.0, None  # areaはスクロールエリア（Mainが設定）
         self.setMouseTracking(True)
+
+    def hbar(self):
+        return self.area.horizontalScrollBar()
+
+    def set_zoom(self, z, anchor=None):
+        """anchor=(サンプル, 表示内のx)を指定すると、その点を動かさずに拡大縮小する。"""
+        z = min(400.0, max(1.0, z))
+        if anchor is None:
+            anchor = (self.engine.pos, self.x_of(self.engine.pos) - self.hbar().value())
+        self.zoom = z
+        self.setMinimumWidth(int(self.area.viewport().width() * z) if z > 1 else 0)
+        self.resize(max(self.minimumWidth(), self.area.viewport().width()), self.height())
+        sample, vx = anchor
+        QTimer.singleShot(0, lambda: (self.hbar().setValue(int(self.x_of(sample) - vx)),
+                                      self.update()))
+
+    def follow(self):
+        """再生位置が画面の外に出そうなら、ページ送りする。"""
+        if self.zoom <= 1:
+            return
+        bar, vw = self.hbar(), self.area.viewport().width()
+        x = self.x_of(self.engine.pos)
+        if x > bar.value() + vw - 30 or x < bar.value() + self.LEFT:
+            bar.setValue(int(x - self.LEFT - 20))
+
+    def wheelEvent(self, e):
+        if e.modifiers() & Qt.ControlModifier:
+            x = e.position().x()
+            self.set_zoom(self.zoom * (1.25 if e.angleDelta().y() > 0 else 0.8),
+                          (self.sample_at(x), x - self.hbar().value()))
+            e.accept()
+        else:
+            e.ignore()
 
     def x_of(self, s):
         return self.LEFT + (self.width() - self.LEFT - 8) * s / max(1, self.engine.length)
@@ -160,23 +211,27 @@ class Timeline(QWidget):
         if not pr:
             return
         sec = self.engine.length / SR
-        step = next((s for s in (1, 2, 5, 10, 30, 60, 120, 300, 600)
+        step = next((s for s in (0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600)
                      if sec / s <= (W - self.LEFT) / 60), 900)
         p.setPen(QColor("#888"))
-        for t in range(0, int(sec) + 1, step):
-            x = self.x_of(t * SR)
+        for k in range(int(sec / step) + 1):
+            t = k * step
+            x = self.x_of(round(t * SR))
             p.drawLine(QPointF(x, self.TOP - 6), QPointF(x, self.TOP))
-            p.drawText(QPointF(x + 3, self.TOP - 8), f"{t // 60}:{t % 60:02d}")
+            m, sc = divmod(t, 60)
+            p.drawText(QPointF(x + 3, self.TOP - 8),
+                       f"{int(m)}:{sc:04.1f}" if step < 1 else f"{int(m)}:{int(sc):02d}")
 
         def bar(row, s, e, color):
             y = self.TOP + row * self.ROW + 4
             p.fillRect(QRectF(self.x_of(s), y, max(2.0, self.x_of(e) - self.x_of(s)),
                               self.ROW - 8), QColor(color))
 
+        off = self.hbar().value() if self.area else 0
+        labels = []
+
         def label(row, text):
-            p.setPen(QColor("#ddd"))
-            p.drawText(QRectF(8, self.TOP + row * self.ROW, self.LEFT - 8, self.ROW),
-                       Qt.AlignVCenter, text)
+            labels.append((row, text))
 
         label(0, "採用")
         for s, e, tid in pr.segments:
@@ -199,6 +254,11 @@ class Timeline(QWidget):
         x = self.x_of(self.engine.pos)
         p.setPen(QColor("#ff5252"))
         p.drawLine(QPointF(x, 0), QPointF(x, self.height()))
+        p.fillRect(QRectF(off, 0, self.LEFT - 4, self.height()), QColor("#1b1d22"))
+        p.setPen(QColor("#ddd"))
+        for row, text in labels:
+            p.drawText(QRectF(off + 8, self.TOP + row * self.ROW, self.LEFT - 12, self.ROW),
+                       Qt.AlignVCenter, text)
 
     def mousePressEvent(self, e):
         if not self.engine.project or self.engine.recording or e.button() != Qt.LeftButton:
@@ -358,6 +418,16 @@ class Main(QMainWindow):
         scroll = QScrollArea(widgetResizable=True)
         scroll.setWidget(self.timeline)
         scroll.setMinimumHeight(170)
+        self.timeline.area = scroll
+        scroll.horizontalScrollBar().valueChanged.connect(lambda _: self.timeline.update())
+        zoom = QHBoxLayout()
+        zoom.addWidget(QLabel("タイムライン"))
+        button(zoom, "－", lambda: self.timeline.set_zoom(self.timeline.zoom / 1.5))
+        button(zoom, "＋", lambda: self.timeline.set_zoom(self.timeline.zoom * 1.5))
+        button(zoom, "全体", lambda: self.timeline.set_zoom(1))
+        zoom.addWidget(QLabel("（Ctrl+ホイールでも拡大縮小。再生位置が画面外に出ると自動で追従）"))
+        zoom.addStretch()
+        v.addLayout(zoom)
         v.addWidget(scroll, 1)
         v.addWidget(QLabel("テイク行をクリック＝全体を採用 ／ ドラッグ＝その区間だけ採用 "
                            "／ 右クリック＝試聴・削除"))
@@ -366,7 +436,11 @@ class Main(QMainWindow):
                         ("Left", lambda: self.jump(-5)), ("Right", lambda: self.jump(5)),
                         (",", lambda: self.jump(-1 / self.fps)),
                         (".", lambda: self.jump(1 / self.fps)),
-                        ("Home", lambda: self.engine.seek(0))):
+                        ("Home", lambda: self.engine.seek(0)),
+                        ("=", lambda: self.timeline.set_zoom(self.timeline.zoom * 1.5)),
+                        ("+", lambda: self.timeline.set_zoom(self.timeline.zoom * 1.5)),
+                        ("-", lambda: self.timeline.set_zoom(self.timeline.zoom / 1.5)),
+                        ("0", lambda: self.timeline.set_zoom(1))):
             QShortcut(QKeySequence(key), self, activated=fn)
 
     # ---- デバイス ----
@@ -533,10 +607,12 @@ class Main(QMainWindow):
         self.status.setStyleSheet(f"font: bold 28px; color: white; background:{bg};"
                                   "padding: 8px; border-radius: 6px;")
         self.main_view.overlay = str(int((e.cue - e.pos) / SR) + 1) if counting else ""
-        self.meter.level = e.level
+        self.meter.feed(e.take_level())
         self.meter.clip = e.peak_hold >= 0.999
         for w in (self.main_view, self.ahead_view, self.meter):
             w.update()
+        if playing:
+            self.timeline.follow()
         if playing or self.was_playing or self.timeline.drag is None:
             self.timeline.update()
         self.was_playing = playing
